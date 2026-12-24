@@ -33,7 +33,11 @@ def test_vercel_build_runs_migrations_before_idempotent_seed(monkeypatch):
         vercel_build.run_build()
 
     assert run.call_count == 2
-    assert run.call_args_list[0].args[0][1:] == ["-m", "alembic", "upgrade", "head"]
+    # Alembic is invoked via its installed CLI (python -m breaks because
+    # backend/alembic/ shadows the package) with an explicit -c config path.
+    assert run.call_args_list[0].args[0][1] == "-c"
+    assert run.call_args_list[0].args[0][3:] == ["upgrade", "head"]
+    assert Path(run.call_args_list[0].args[0][2]).name == "alembic.ini"
     assert run.call_args_list[1].args[0][1:] == ["seed_demo.py"]
     assert all(call.kwargs["check"] for call in run.call_args_list)
     assert all(call.kwargs["cwd"] == Path(vercel_build.__file__).resolve().parent for call in run.call_args_list)
