@@ -1,14 +1,19 @@
 """
 AI service layer.
-- generate_scenario_metadata(): uses LLaMA 3.3 70B via Groq (one call at scenario creation)
+- generate_scenario_metadata(): one provider-agnostic LLM call at scenario creation
 - engine_init(): initializes the full notebook engine for a new session
-- engine_turn(): runs one turn through the full engine (not a bare Groq call)
+- engine_turn(): runs one turn through the full engine (not a bare LLM call)
+
+The brain behind every call is resolved by llm_provider.py from environment
+configuration (Z.ai GLM, Groq, OpenRouter, OpenAI, or a custom
+OpenAI-compatible endpoint); this module no longer knows which vendor is
+plugged in, only that it speaks chat-completions.
 """
 import asyncio
 import re
 import json
 import logging
-from groq import Groq
+import llm_provider
 from config import settings
 from engine import Scenario, scenario_to_engine, serialize_engine, deserialize_engine
 from engine.call import init_client, MAX_RAW_TURNS
@@ -63,31 +68,69 @@ async def _reserve_turn_budget(estimated_tokens: int = TURN_TOKEN_ESTIMATE):
     reservation = min(estimated_tokens, TPM_LIMIT)
     ok = await reserve_token_budget(redis, reservation, max_wait=max_wait)
     if not ok:
-        raise RuntimeError("Groq capacity is fully booked right now — try again shortly.")
+        raise RuntimeError("LLM capacity is fully booked right now — try again shortly.")
 
-# Engine models available for play. The entire previous roster (llama-3.1-8b-
-# instant, llama-3.3-70b-versatile, llama-3.1-70b-versatile, gemma2-9b-it,
-# mixtral-8x7b-32768) was decommissioned by Groq -- confirmed live via
-# client.models.list() against the real account, every one of those IDs is
-# gone, not just the two Groq's deprecation-notice emails named. Replaced
-# with Groq's own recommended successors, cross-checked against that same
-# live model list (openai/gpt-oss-20b, openai/gpt-oss-120b, qwen/qwen3.6-27b
-# all confirmed present and active).
-ENGINE_MODELS = {
-    "openai/gpt-oss-20b":  "GPT-OSS 20B — fastest",
-    "openai/gpt-oss-120b": "GPT-OSS 120B — best quality",
-    "qwen/qwen3.6-27b":    "Qwen 3.6 27B — balanced",
-}
-DEFAULT_ENGINE_MODEL = "openai/gpt-oss-20b"
-METADATA_MODEL       = "openai/gpt-oss-120b"
+# Engine models available for play, resolved from the active provider's
+# catalogue (see llm_provider.py). History for the record: Groq decommissioned
+# this app's entire model roster twice (first llama-3.1/3.3 + gemma2 +
+# mixtral, then qwen/qwen3.6-27b on 2026-09-14), each time breaking every
+# deployed turn until code was rewritten -- which is exactly why the roster
+# now lives in config, not in hardcoded IDs. The /models endpoint serves
+# this dict straight to the frontend's model selector.
+ENGINE_MODELS        = llm_provider.engine_models()
+DEFAULT_ENGINE_MODEL = llm_provider.default_model()
+METADATA_MODEL       = llm_provider.metadata_model()
 
-_groq = Groq(api_key=settings.groq_api_key) if settings.groq_api_key else None
+
+def _llm_api_key() -> str:
+    """API key for the active provider. Reads through `settings` first (not a
+    cached resolve()) so an explicit custom LLM_API_KEY wins and so test
+    patches of ai_service.settings keep working through the legacy
+    GROQ_API_KEY path."""
+    if settings.llm_api_key:
+        return settings.llm_api_key
+    key = llm_provider.api_key()
+    if key:
+        return key
+    return settings.groq_api_key
+
+
+_metadata_client = None
+
+
+def _get_metadata_client():
+    """Lazily-built sync client for the one-shot scenario-metadata call.
+    None when no key is configured -- callers fall back to a no-LLM stub,
+    same behavior the Groq-only build had."""
+    global _metadata_client
+    if _metadata_client is None:
+        key = _llm_api_key()
+        if not key:
+            return None
+        from engine.call import LLMClient
+        _metadata_client = LLMClient(key, llm_provider.base_url())
+    return _metadata_client
+
+
+# Startup visibility: which brain is wired in. main.py's legacy lifespan
+# warning only knows about GROQ_API_KEY, so this import-time pair is the
+# provider-accurate record (import runs once per process, same lifecycle
+# point FastAPI would log at).
+if llm_provider.api_key():
+    logger.info("LLM brain active: %s (default model %s)",
+                llm_provider.provider_name(), llm_provider.default_model())
+else:
+    logger.warning(
+        "No LLM API key configured (ZAI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY / "
+        "OPENAI_API_KEY, or LLM_API_KEY + LLM_BASE_URL) -- all LLM calls will fail."
+    )
 
 
 # ── Scenario metadata ─────────────────────────────────────────
 
 async def generate_scenario_metadata(char_name, char_title, char_personality, greeting) -> dict:
-    if not _groq:
+    client = _get_metadata_client()
+    if client is None:
         return {"title": char_name, "brief": char_title, "tags": [], "intensity": 3}
 
     prompt = (
@@ -103,7 +146,7 @@ async def generate_scenario_metadata(char_name, char_title, char_personality, gr
         "  intensity: integer 1-5 (1=mild, 5=extreme)\n\n"
         "Output ONLY valid JSON. No markdown. No explanation."
     )
-    completion = _groq.chat.completions.create(
+    completion = client.chat.completions.create(
         model=METADATA_MODEL,
         messages=[{"role": "user", "content": prompt}],
         max_tokens=300, temperature=0.2,
@@ -133,15 +176,18 @@ async def engine_init(
 ) -> dict:
     """
     Initializes the full roleplay engine for a new session.
-    Runs 15-20 Groq calls to build all 7 context layers.
+    Runs 15-20 LLM calls to build all 7 context layers.
     Returns serialized engine state ready for Redis storage.
     """
-    if not settings.groq_api_key:
-        raise RuntimeError("GROQ_API_KEY not set")
+    if not _llm_api_key():
+        raise RuntimeError(
+            "No LLM API key configured (set ZAI_API_KEY / GROQ_API_KEY / "
+            "OPENROUTER_API_KEY / OPENAI_API_KEY, or LLM_API_KEY + LLM_BASE_URL)"
+        )
 
     await _reserve_turn_budget(FULL_INIT_TOKEN_ESTIMATE)
     # Point engine's call() at the chosen model
-    init_client(settings.groq_api_key, engine_model)
+    init_client(_llm_api_key(), engine_model)
 
     # Build content filter object
     from engine.types import ContentFilter, FilterState
@@ -180,10 +226,10 @@ async def engine_prefab(
     At session start, engine_init_from_prefab() patches the actual player in
     with 1 LLM call instead of 15-20.
     """
-    if not settings.groq_api_key:
+    if not _llm_api_key():
         return None
     await _reserve_turn_budget(FULL_INIT_TOKEN_ESTIMATE)
-    init_client(settings.groq_api_key, DEFAULT_ENGINE_MODEL)
+    init_client(_llm_api_key(), DEFAULT_ENGINE_MODEL)
     from engine.types import ContentFilter, FilterState
     scenario = Scenario(
         char_name=char_name,
@@ -214,7 +260,7 @@ async def engine_init_from_prefab(
     import copy
     from engine.call import call
     await _reserve_turn_budget(estimated_tokens=1500)  # single call -- appearance highlights only
-    init_client(settings.groq_api_key, engine_model)
+    init_client(_llm_api_key(), engine_model)
 
     state = copy.deepcopy(prefab_state)
 
@@ -309,7 +355,7 @@ async def engine_step(
     """
     await _reserve_turn_budget()
     # Re-point call() at the model for this turn
-    init_client(settings.groq_api_key, engine_model)
+    init_client(_llm_api_key(), engine_model)
 
     engine = deserialize_engine(engine_state)
     result = await asyncio.to_thread(engine.step, player_input, continue_narrative)
@@ -336,7 +382,7 @@ async def engine_regenerate(
     there's no turn yet to regenerate.
     """
     await _reserve_turn_budget()
-    init_client(settings.groq_api_key, engine_model)
+    init_client(_llm_api_key(), engine_model)
 
     engine = deserialize_engine(engine_state)
     result = await asyncio.to_thread(engine.regenerate)
@@ -367,7 +413,7 @@ async def engine_step_stream(engine_state, player_input, engine_model=DEFAULT_EN
     things rather than drift further apart.
     """
     await _reserve_turn_budget()
-    init_client(settings.groq_api_key, engine_model)
+    init_client(_llm_api_key(), engine_model)
     engine = deserialize_engine(engine_state)
 
     engine.turn += 1
