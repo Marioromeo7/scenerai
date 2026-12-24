@@ -1,25 +1,188 @@
+"""OpenAI-compatible chat-completions transport for the engine.
+
+Formerly a thin wrapper around the Groq SDK; now speaks the same wire
+protocol (POST {base_url}/chat/completions, OpenAI request/response JSON)
+directly over httpx so the brain can be any OpenAI-compatible provider —
+Z.ai GLM, Groq, OpenRouter, OpenAI, or a custom endpoint — resolved by
+llm_provider.py from environment configuration. The public surface
+(client.chat.completions.create(...), init_client(), call(),
+async_stream_call()) and the retry semantics are unchanged, so the engine
+and its tests don't change shape; only the brain underneath does.
+"""
 import re
 import time
+import json
 import asyncio
 import logging
 import contextvars
-from groq import Groq, AsyncGroq
+from types import SimpleNamespace
+
+import httpx
+
+import llm_provider
 
 logger = logging.getLogger(__name__)
 
 # Per-async-task context vars — each FastAPI request gets its own isolated client.
 # asyncio.to_thread() copies the context, so engine threads also see the right client.
-_client_var:       contextvars.ContextVar = contextvars.ContextVar('groq_client')
-_async_client_var: contextvars.ContextVar = contextvars.ContextVar('groq_async_client')
-_model_var:        contextvars.ContextVar = contextvars.ContextVar('groq_model', default='openai/gpt-oss-20b')
+_client_var:       contextvars.ContextVar = contextvars.ContextVar('llm_client')
+_async_client_var: contextvars.ContextVar = contextvars.ContextVar('llm_async_client')
+_model_var:        contextvars.ContextVar = contextvars.ContextVar('llm_model', default=llm_provider.default_model())
 
 SUMMARY_EVERY = 8
 MAX_RAW_TURNS = 14
 
+# Bound a single LLM call below Vercel's 300s function ceiling while leaving
+# room for slow reasoning models: generous read, quick connect.
+_HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=240.0, write=30.0, pool=10.0)
 
-def init_client(api_key: str, model: str = 'openai/gpt-oss-20b'):
-    _client_var.set(Groq(api_key=api_key))
-    _async_client_var.set(AsyncGroq(api_key=api_key))
+
+class LLMHTTPError(RuntimeError):
+    """Non-2xx from the provider. The message embeds both the status code and
+    the raw body so call()'s rate-limit detection keeps working unchanged
+    across providers: '429' in str(e), 'rate limit' in msg, and the
+    try-again-in-Xms wait parsing all read from this string."""
+    def __init__(self, status_code: int, body: str):
+        self.status_code = status_code
+        super().__init__(f"HTTP {status_code}: {body[:500]}")
+
+
+def _completion_namespace(data: dict) -> SimpleNamespace:
+    """OpenAI response JSON → the attribute shape call() expects:
+    .choices[0].message.content / .choices[0].finish_reason."""
+    choice = (data.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    return SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content=message.get("content")),
+        finish_reason=choice.get("finish_reason"),
+    )])
+
+
+class _Completions:
+    def __init__(self, owner):
+        self._owner = owner
+
+    def create(self, **kwargs):
+        return self._owner._create_sync(**kwargs)
+
+
+class _Chat:
+    def __init__(self, owner):
+        self.completions = _Completions(owner)
+
+
+class LLMClient:
+    """Sync OpenAI-compatible chat client (httpx.Client under the hood).
+    Mirrors the old Groq SDK's client.chat.completions.create(...) surface
+    so call() and its tests are untouched. Thread-safe for the engine's
+    asyncio.to_thread() usage."""
+
+    def __init__(self, api_key: str, base_url: str):
+        self._http = httpx.Client(
+            base_url=base_url, timeout=_HTTP_TIMEOUT,
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        self.chat = _Chat(self)
+
+    def _create_sync(self, *, model, messages, max_tokens, temperature, stream=False, **extra):
+        if stream:
+            raise RuntimeError("the sync client cannot stream — use AsyncLLMClient")
+        extra_body = extra.pop("extra_body", None) or {}
+        payload = {"model": model, "messages": messages,
+                   "max_tokens": max_tokens, "temperature": temperature, **extra_body}
+        r = self._http.post("chat/completions", json=payload)
+        if r.status_code != 200:
+            raise LLMHTTPError(r.status_code, r.text)
+        return _completion_namespace(r.json())
+
+    def close(self):
+        self._http.close()
+
+
+class _AsyncCompletions:
+    def __init__(self, owner):
+        self._owner = owner
+
+    async def create(self, **kwargs):
+        return await self._owner._create_async(**kwargs)
+
+
+class _AsyncChat:
+    def __init__(self, owner):
+        self.completions = _AsyncCompletions(owner)
+
+
+class AsyncLLMClient:
+    """Async OpenAI-compatible client. Non-streaming calls use one
+    short-lived AsyncClient per request; a streaming call owns its
+    AsyncClient for the lifetime of the generator and closes it in
+    finally — short-lived on purpose: serverless instances come and
+    go, and per-turn clients avoid cross-request socket state."""
+
+    def __init__(self, api_key: str, base_url: str):
+        self._base_url = base_url
+        self._headers = {"Authorization": f"Bearer {api_key}"}
+        self.chat = _AsyncChat(self)
+
+    async def _create_async(self, *, model, messages, max_tokens, temperature, stream=False, **extra):
+        extra_body = extra.pop("extra_body", None) or {}
+        payload = {"model": model, "messages": messages,
+                   "max_tokens": max_tokens, "temperature": temperature, **extra_body}
+        http = httpx.AsyncClient(base_url=self._base_url, timeout=_HTTP_TIMEOUT,
+                                 headers=self._headers)
+        if not stream:
+            try:
+                r = await http.post("chat/completions", json=payload)
+                if r.status_code != 200:
+                    raise LLMHTTPError(r.status_code, r.text)
+                return _completion_namespace(r.json())
+            finally:
+                await http.aclose()
+        return self._stream(http, payload)
+
+    async def _stream(self, http: httpx.AsyncClient, payload: dict):
+        """SSE reader — yields chunk namespaces exposing
+        .choices[0].delta.content, the exact shape the previous AsyncGroq
+        client's stream produced, so async_stream_call() is unchanged."""
+        try:
+            async with http.stream("POST", "chat/completions", json=payload) as r:
+                if r.status_code != 200:
+                    body = (await r.aread()).decode("utf-8", "replace")
+                    raise LLMHTTPError(r.status_code, body)
+                async for line in r.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data:
+                        continue
+                    if data == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data)
+                    except json.JSONDecodeError:
+                        # Keep-alive/comment lines and provider quirks —
+                        # skip rather than kill a healthy stream.
+                        continue
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    content = ((choices[0].get("delta") or {}).get("content"))
+                    if content:
+                        yield SimpleNamespace(choices=[SimpleNamespace(
+                            delta=SimpleNamespace(content=content), index=0,
+                        )])
+        finally:
+            await http.aclose()
+
+
+def init_client(api_key: str, model: str):
+    """Points the engine at (api_key, model) for the calling task's context.
+    The endpoint is the active provider's base_url (llm_provider.resolve()),
+    so this same entry point drives any brain; same signature the Groq-only
+    build had, one argument pair different underneath."""
+    url = llm_provider.base_url()
+    _client_var.set(LLMClient(api_key, url))
+    _async_client_var.set(AsyncLLMClient(api_key, url))
     _model_var.set(model)
 
 
@@ -72,10 +235,10 @@ def call(system, history, max_tokens=600, temp=0.82, retries=6):
             response = (choice.message.content or '').strip()
             if not response:
                 logger.error(
-                    'Groq returned empty final content (model=%s max_tokens=%d finish_reason=%s)',
+                    'LLM returned empty final content (model=%s max_tokens=%d finish_reason=%s)',
                     model, _completion_token_limit(model, max_tokens), choice.finish_reason,
                 )
-                raise RuntimeError('Groq returned an empty response')
+                raise RuntimeError('LLM returned an empty response')
             _log_call(model, max_tokens, temp, latency, system, history, response)
             return response, latency
         except Exception as e:
@@ -153,7 +316,7 @@ async def async_stream_call(system, history, max_tokens=600, temp=0.82, retries=
                     yield delta
             response = ''.join(collected)
             if not response.strip():
-                raise RuntimeError('Groq returned an empty streamed response')
+                raise RuntimeError('LLM returned an empty streamed response')
             latency  = round(time.time() - t0, 2)
             logger.info('[LLM STREAM] done — latency=%.2fs tokens_out=%d | → "%s"',
                         latency, len(collected), response[:80].replace('\n', ' '))

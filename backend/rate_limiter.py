@@ -35,8 +35,20 @@ the running stack.
 """
 import asyncio
 import time
+import logging
 
-TPM_LIMIT = 8000  # re-measured live 2026-08-18 via Groq's x-ratelimit-limit-tokens header
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+
+import llm_provider
+
+logger = logging.getLogger(__name__)
+
+TPM_LIMIT = llm_provider.tpm_limit()
+# Provider default, resolved at import: 8000 for Groq (re-measured live
+# 2026-08-18 via Groq's x-ratelimit-limit-tokens header), 0 -- gate
+# disabled -- for providers whose limits are not that tight. LLM_TPM_LIMIT
+# overrides whatever the provider default is.
 WINDOW_KEY = "groq_tpm_window"
 WINDOW_SECONDS = 60
 POLL_INTERVAL = 0.5
@@ -53,6 +65,24 @@ async def reserve_token_budget(redis, estimated_tokens: int, max_wait: float = 3
     INCRBY is atomic in Redis, so this avoids a race where two concurrent
     callers both pass a separate GET check and jointly overshoot the
     budget."""
+    if TPM_LIMIT <= 0:
+        # Gate disabled for the active provider (see TPM_LIMIT above) --
+        # still a real call into this function so wiring tests and callers
+        # stay identical whether the gate is on or off.
+        return True
+
+    try:
+        return await _reserve_loop(redis, estimated_tokens, max_wait)
+    except (RedisConnectionError, RedisTimeoutError) as exc:
+        # Fail open, loudly: the TPM gate is a courtesy queue for a shared
+        # provider quota, not a correctness invariant -- a Redis outage must
+        # not take every turn down with it. call()'s own 429 retry handling
+        # stays the net behind this.
+        logger.warning("TPM budget gate unavailable (Redis unreachable) -- failing open: %s", exc)
+        return True
+
+
+async def _reserve_loop(redis, estimated_tokens: int, max_wait: float) -> bool:
     deadline = time.monotonic() + max_wait
     while True:
         new_total = await redis.incrby(WINDOW_KEY, estimated_tokens)

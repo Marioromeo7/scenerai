@@ -26,7 +26,7 @@ its own empirical research behind the prompt/generation strategy, not just an AP
 
 ## Stack
 
-- **Backend**: FastAPI + SQLAlchemy (async) + PostgreSQL + Redis + Groq LLMs
+- **Backend**: FastAPI + SQLAlchemy (async) + PostgreSQL + Redis + pluggable LLM brain (Z.ai GLM by default; Groq, OpenRouter, OpenAI, or any OpenAI-compatible endpoint via env vars)
 - **Generative media**: Stable Diffusion 1.5 (diffusers) + inpainting, CLIP + BLIP-VQA for
   consistency scoring, Kokoro-82M local TTS, ffmpeg for per-turn video
 - **Frontend**: React + Vite + TanStack Query
@@ -36,7 +36,8 @@ its own empirical research behind the prompt/generation strategy, not just an AP
 
 ```powershell
 Copy-Item .env.example .env
-# Set POSTGRES_PASSWORD, REDIS_PASSWORD, JWT_SECRET, and GROQ_API_KEY in .env.
+# Set POSTGRES_PASSWORD, REDIS_PASSWORD, JWT_SECRET, and an LLM key in .env
+# (ZAI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY).
 docker compose up --build -d
 ```
 
@@ -129,7 +130,13 @@ manual checks):
 
 See `.env.example` for all required variables. The most important:
 
-- `GROQ_API_KEY` — required for all LLM calls. Get one at [console.groq.com](https://console.groq.com).
+- One LLM provider key — required for all LLM calls, auto-detected in this order:
+  - `ZAI_API_KEY` — Z.ai GLM ([z.ai](https://z.ai)); the default/recommended brain
+  - `OPENROUTER_API_KEY` — [OpenRouter](https://openrouter.ai)
+  - `GROQ_API_KEY` — [console.groq.com](https://console.groq.com) (legacy brain)
+  - `OPENAI_API_KEY` — OpenAI
+
+  Or point at any OpenAI-compatible endpoint with `LLM_API_KEY` + `LLM_BASE_URL` (+ `LLM_DEFAULT_MODEL`).
 - `JWT_SECRET` — must be a long random string in production.
 - Database/Redis passwords — change from defaults before any real deployment.
 

@@ -19,12 +19,42 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = 30
     refresh_token_expire_days: int = 30
     groq_api_key: str = ""
+    # Pluggable LLM brain (see llm_provider.py). Any OpenAI-compatible
+    # provider works; the active one is auto-detected from whichever key is
+    # present, in this priority: zai -> openrouter -> groq -> openai, unless
+    # LLM_PROVIDER pins one explicitly. Custom endpoints use llm_api_key +
+    # llm_base_url (+ llm_default_model) and take precedence over auto-detect.
+    zai_api_key:        str = ""   # ZAI_API_KEY — Z.ai GLM (https://api.z.ai)
+    openrouter_api_key: str = ""   # OPENROUTER_API_KEY — OpenRouter
+    openai_api_key:     str = ""   # OPENAI_API_KEY — OpenAI
+    llm_provider:       str = ""   # LLM_PROVIDER — force zai|groq|openrouter|openai
+    llm_api_key:        str = ""   # LLM_API_KEY — custom provider key
+    llm_base_url:       str = ""   # LLM_BASE_URL — custom OpenAI-compatible endpoint
+    llm_default_model:  str = ""   # LLM_DEFAULT_MODEL — model id for custom endpoints
+    llm_tpm_limit:      int = 0    # LLM_TPM_LIMIT — 0 = provider default (Groq 8000, others off)
     media_enabled: bool = False
     # Vercel portfolio deployments do not run a persistent ARQ worker. Ready
     # prefab sessions can initialize inline; background authoring jobs stay off.
     serverless_mode: bool = False
     alert_webhook_url: str = ""
     alert_webhook_format: str = "generic"
+
+    @field_validator("redis_url", mode="before")
+    @classmethod
+    def normalize_redis_url(cls, value):
+        """Upstash's Redis endpoints accept TLS connections only, on the
+        standard 6379 port. Provider dashboards show both forms, and the
+        plaintext redis:// URL copy-pastes just as easily -- but every
+        command then dies with `ConnectionError: Error 16 ... Device or
+        resource busy` (found live on the Vercel production deployment:
+        register/login 500'd on exactly this). Auto-upgrade the scheme for
+        upstash.io hosts rather than relying on the operator noticing a
+        one-character difference; non-Upstash URLs pass through untouched."""
+        if isinstance(value, str):
+            parts = urlsplit(value)
+            if parts.scheme == "redis" and (parts.hostname or "").endswith(".upstash.io"):
+                return urlunsplit(("rediss", parts.netloc, parts.path, parts.query, parts.fragment))
+        return value
 
     @field_validator("database_url", mode="before")
     @classmethod

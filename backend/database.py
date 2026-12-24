@@ -31,7 +31,14 @@ _redis: Redis | None = None
 async def get_redis() -> Redis:
     global _redis
     if _redis is None:
-        _redis = Redis.from_url(settings.redis_url, encoding="utf-8", decode_responses=True)
+        _redis = Redis.from_url(
+            settings.redis_url, encoding="utf-8", decode_responses=True,
+            # Fail fast instead of hanging a request for redis-py's default
+            # (~unbounded connect) when Redis is unreachable: callers either
+            # surface a clean error or fail open, both far better than a
+            # silently stalling request against a serverless deadline.
+            socket_connect_timeout=3.0, socket_timeout=5.0,
+        )
         logger.info("Redis connection established")
     return _redis
 
