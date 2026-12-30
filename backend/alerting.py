@@ -43,8 +43,11 @@ async def send_alert(
     if cooldown_key:
         now = time.monotonic()
         async with _cooldown_lock:
-            previous = _last_sent.get(cooldown_key, 0.0)
-            if now - previous < cooldown_seconds:
+            # None (never sent) must NOT be treated as "sent at t=0": on a
+            # freshly booted host time.monotonic() is small, which would
+            # wrongly suppress the very first alert within cooldown_seconds.
+            previous = _last_sent.get(cooldown_key)
+            if previous is not None and now - previous < cooldown_seconds:
                 return False
             _last_sent[cooldown_key] = now
             if len(_last_sent) > 128:

@@ -34,9 +34,10 @@ production build:
 | --- | --- |
 | `DATABASE_URL` | Neon pooled connection URL for app requests |
 | `DATABASE_URL_UNPOOLED` | Neon direct connection URL for build-time Alembic migrations |
-| `REDIS_URL` | Upstash TLS TCP URL (`rediss://…`); the FastAPI backend uses this variable |
+| `REDIS_URL` | Upstash TCP URL; must be TLS (`rediss://…`). The backend also auto-upgrades `redis://…upstash.io` to TLS, but set `rediss://` here anyway |
 | `JWT_SECRET` | Long random secret, at least 32 random bytes |
-| `GROQ_API_KEY` | Groq API key, server-side only |
+| `ZAI_API_KEY` | Recommended brain: Z.ai GLM key (https://z.ai), server-side only. Models: `glm-5.4` / `glm-5.3-flash` / `glm-4.6` |
+| `GROQ_API_KEY` | Alternative brain: Groq API key, server-side only. Only one of `ZAI_API_KEY`/`GROQ_API_KEY`/`OPENROUTER_API_KEY`/`OPENAI_API_KEY` is needed — the backend auto-detects (Z.ai first) |
 | `SERVERLESS_MODE` | `true` |
 | `MEDIA_ENABLED` | `false` |
 | `VITE_PORTFOLIO_MODE` | `true` |
@@ -61,7 +62,7 @@ automatically.
 
 The backend build applies Alembic migrations using `DATABASE_URL_UNPOOLED`, then runs the
 idempotent demo seeder using `DATABASE_URL`. It inserts the prefab-ready public scenario “The Quiet
-Frequency” without making a Groq call. `SERVERLESS_MODE=true` disables the persistent ARQ worker;
+Frequency” without making any LLM call. `SERVERLESS_MODE=true` disables the persistent ARQ worker;
 published prefab-ready scenarios can be played inline, while scenario creation, publishing, draft
 previews, and generated media are disabled in this portfolio profile.
 
